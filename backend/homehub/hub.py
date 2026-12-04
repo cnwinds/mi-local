@@ -32,6 +32,7 @@ PUBLIC_FIELDS = ("id", "name", "room", "kind", "model", "hidden")
 DRIVER_FIELDS = ("driver", "ip", "token", "sid", "midea_token", "device_id")
 CLOUD_SYNC_INTERVAL = 30 * 60
 CLOUD_ONLINE_INTERVAL = 5 * 60
+GATEWAY_RETRY_INTERVAL = 30
 DOORBELL_ID = "gw2.doorbell"
 GW_DRIVERS = ("gw2", "gw2bell")
 USAGE_KINDS = {"light", "plug", "ac", "bath_heater", "other"}
@@ -138,11 +139,27 @@ class Hub:
 
     async def _gateway_watch(self) -> None:
         last = None
+        last_retry = time.monotonic()
         while True:
             connected = bool(self.gateway and self.gateway.connected)
             if connected != last:
                 last = connected
                 self.broadcast({"type": "gateway"})
+            now = time.monotonic()
+            if connected:
+                last_retry = now
+            elif now - last_retry >= GATEWAY_RETRY_INTERVAL:
+                gw = self._gw_record()
+                if gw and gateway_ip(gw):
+                    last_retry = now
+                    if self.gateway is None:
+                        await self._restart_gateway()
+                    else:
+                        try:
+                            await self.gateway.rejoin_multicast()
+                            log.info("gateway %s: rejoined multicast group", self.gateway.ip)
+                        except OSError as e:
+                            log.warning("gateway %s: multicast rejoin failed: %s", self.gateway.ip, e)
             await asyncio.sleep(5)
 
     def gateway_status(self) -> dict:

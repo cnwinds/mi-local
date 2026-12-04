@@ -65,3 +65,53 @@ def test_switching_gateway_replaces_the_old_record(hub):
     status = asyncio.run(hub.configure_gateway("555"))
     assert status["id"] == "555" and not status["has_key"]
     assert [r["id"] for r in hub.records.values() if r["kind"] == "gateway"] == ["555"]
+
+
+def test_gateway_watch_retries_start_and_rejoins_multicast(hub, monkeypatch):
+    asyncio.run(hub.configure_gateway("100000001", lan_key="abcdEFGH12345678"))
+    hub.restarts = 0
+    monkeypatch.setattr(hub_module, "GATEWAY_RETRY_INTERVAL", 0)
+
+    async def run_one_iteration():
+        orig_sleep = asyncio.sleep
+        calls = 0
+
+        async def fast_sleep(_delay):
+            nonlocal calls
+            calls += 1
+            if calls >= 1:
+                raise asyncio.CancelledError
+            await orig_sleep(0)
+
+        monkeypatch.setattr(hub_module.asyncio, "sleep", fast_sleep)
+        with pytest.raises(asyncio.CancelledError):
+            await hub._gateway_watch()
+
+    # 1) Gateway failed to start at boot (self.gateway is None) -> triggers _restart_gateway
+    hub.gateway = None
+    asyncio.run(run_one_iteration())
+    assert hub.restarts == 1
+
+    # 2) Gateway exists but lost multicast (connected is False) -> triggers rejoin_multicast
+    class FakeGateway:
+        ip = "192.168.1.120"
+        connected = False
+        rejoins = 0
+
+        async def rejoin_multicast(self):
+            self.rejoins += 1
+
+    gw = FakeGateway()
+    hub.gateway = gw
+    asyncio.run(run_one_iteration())
+    assert gw.rejoins == 1
+    assert hub.restarts == 1
+
+    # 3) rejoin_multicast raising OSError does not crash _gateway_watch
+    async def failing_rejoin():
+        gw.rejoins += 1
+        raise OSError(19, "No such device")
+
+    gw.rejoin_multicast = failing_rejoin
+    asyncio.run(run_one_iteration())
+    assert gw.rejoins == 2

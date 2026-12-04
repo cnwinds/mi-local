@@ -73,18 +73,45 @@ class Gateway2:
         self._request_lock: asyncio.Lock | None = None
         self.last_seen = 0.0
 
-    async def start(self) -> None:
+    def _open_mcast_socket(self) -> socket.socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("", PORT))
-        mreq = struct.pack("4s4s", socket.inet_aton(MCAST), socket.inet_aton(self.lan_ip))
-        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
-        sock.setblocking(False)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("", PORT))
+            mreq = struct.pack("4s4s", socket.inet_aton(MCAST), socket.inet_aton(self.lan_ip))
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP, mreq)
+            sock.setblocking(False)
+        except Exception:
+            sock.close()
+            raise
+        return sock
+
+    async def start(self) -> None:
+        sock = self._open_mcast_socket()
         self._request_lock = asyncio.Lock()
         loop = asyncio.get_running_loop()
-        self._mcast_transport, _ = await loop.create_datagram_endpoint(lambda: _Protocol(self._handle), sock=sock)
-        self._transport, _ = await loop.create_datagram_endpoint(
-            lambda: _Protocol(self._handle), local_addr=("0.0.0.0", 0))
+        try:
+            self._mcast_transport, _ = await loop.create_datagram_endpoint(lambda: _Protocol(self._handle), sock=sock)
+            self._transport, _ = await loop.create_datagram_endpoint(
+                lambda: _Protocol(self._handle), local_addr=("0.0.0.0", 0))
+        except Exception:
+            if not self._mcast_transport:
+                sock.close()
+            self.stop()
+            raise
+
+    async def rejoin_multicast(self) -> None:
+        """Rebind the multicast socket and rejoin 224.0.0.50 (e.g. after a NIC reset drops IGMP membership)."""
+        if self._mcast_transport:
+            self._mcast_transport.close()
+            self._mcast_transport = None
+        sock = self._open_mcast_socket()
+        loop = asyncio.get_running_loop()
+        try:
+            self._mcast_transport, _ = await loop.create_datagram_endpoint(lambda: _Protocol(self._handle), sock=sock)
+        except Exception:
+            sock.close()
+            raise
 
     def stop(self) -> None:
         for transport in (self._mcast_transport, self._transport):
