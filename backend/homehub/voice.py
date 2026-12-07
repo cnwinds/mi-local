@@ -172,6 +172,7 @@ class VoiceBridge:
                 raise
             except Exception as e:
                 log.warning("voice bridge: %s", e)
+                self.hub._notify_if_session_expired()
                 self._set(active=False, error=str(e))
                 await asyncio.sleep(30)
 

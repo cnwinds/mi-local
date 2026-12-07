@@ -16,7 +16,7 @@ from .drivers.cloud import CLOUD_DRIVERS, MiotGenericDriver, MiotRemoteDriver
 from .drivers.miot_transport import CloudTransport, HybridTransport, LanTransport
 from .miot_spec import device_types, load_actions, load_fields
 from .drivers.miio_wifi import DRIVERS
-from .micloud import MiCloud
+from .micloud import SESSION_EXPIRED, MiCloud
 from .rules import RuleEngine
 from .drivers.lockin import LockinCloud, LockinLockDriver
 from .history import History
@@ -62,8 +62,10 @@ class Hub:
         self.subscribers: set[asyncio.Queue] = set()
         self.engine = RuleEngine(self)
         self.gateway: Gateway2 | None = None
-        self.cloud = MiCloud(cloud_file.load())
+        self.cloud = MiCloud(cloud_file.load(), on_persist=cloud_file.save)
         self.cloud_status: dict = {"last_sync": None, "last_error": None, "summary": None, "login": None}
+        if self.cloud.session_expired:
+            self.cloud_status["last_error"] = SESSION_EXPIRED
         self._poll_tasks: dict[str, asyncio.Task] = {}
         self._poll_failures: dict[str, int] = {}
         # did -> online, as Mi Home reports it; refreshed by every sync and every few minutes.
@@ -366,6 +368,7 @@ class Hub:
             try:
                 state = await driver.poll()
             except Exception as e:
+                self._notify_if_session_expired()
                 failures = self._poll_failures.get(device_id, 0) + 1
                 self._poll_failures[device_id] = failures
                 log.debug("poll %s failed (%d in a row): %s", device_id, failures, e)
@@ -376,6 +379,15 @@ class Hub:
                 online = state.get("online", True) and not self._offline_in_cloud(device_id, driver)
                 self.update_state(device_id, {**state, "online": online})
         return self.states.get(device_id, {})
+
+    def _notify_if_session_expired(self) -> None:
+        """Push a cloud update when renew failed inside a worker thread (poll / camera / sync)."""
+        cloud = getattr(self, "cloud", None)
+        status = getattr(self, "cloud_status", None)
+        if not cloud or not status or not cloud.session_expired or status.get("last_error") == SESSION_EXPIRED:
+            return
+        status["last_error"] = SESSION_EXPIRED
+        self.broadcast({"type": "cloud"})
 
     def _offline_in_cloud(self, device_id: str, driver) -> bool:
         """A cloud read succeeds with cached values even for a device that is gone; Mi Home's flag knows better."""
@@ -394,13 +406,18 @@ class Hub:
                 try:
                     self._apply_cloud_online(await asyncio.to_thread(self.cloud.online_status))
                 except Exception as e:
+                    self._notify_if_session_expired()
                     log.debug("cloud online status unavailable: %s", e)
 
     async def command(self, device_id: str, action: str, value=None) -> dict:
         driver = self.drivers.get(device_id)
         if not driver:
             raise KeyError(device_id)
-        await driver.command(action, value)
+        try:
+            await driver.command(action, value)
+        except Exception:
+            self._notify_if_session_expired()
+            raise
         return await self.refresh(device_id)
 
     def update_state(self, device_id: str, partial: dict) -> None:
@@ -545,6 +562,8 @@ class Hub:
                     await self.sync_cloud()
                 except Exception as e:
                     log.warning("cloud sync failed: %s", e)
+            else:
+                self._notify_if_session_expired()
             await asyncio.sleep(CLOUD_SYNC_INTERVAL)
 
     async def start_cloud_login(self, region: str = "cn") -> dict:
@@ -552,31 +571,35 @@ class Hub:
         if login and login["state"] == "waiting" and self.cloud.login_pending and login.get("region") == region:
             return login
         info = await asyncio.to_thread(self.cloud.start_qr_login, region)
+        gen = int(info.pop("_gen"))
         info["region"] = region
         self.cloud_status["login"] = {"state": "waiting", **info}
-        self._tasks.append(asyncio.create_task(self._wait_cloud_login()))
+        self._tasks.append(asyncio.create_task(self._wait_cloud_login(gen)))
         return self.cloud_status["login"]
 
-    async def _wait_cloud_login(self) -> None:
+    async def _wait_cloud_login(self, gen: int) -> None:
         login = self.cloud_status["login"]
         try:
-            ok = await asyncio.to_thread(self.cloud.wait_qr_login)
+            ok = await asyncio.to_thread(self.cloud.wait_qr_login, gen)
         except Exception as e:
             ok = False
+            if gen != self.cloud._login_gen:
+                return
             login["error"] = str(e)
+        if gen != self.cloud._login_gen:
+            return
         login["state"] = "success" if ok else ("error" if "error" in login else "expired")
         self.broadcast({"type": "cloud"})
         if not ok:
             return
-        cloud_file.save(self.cloud.data)
+        self.cloud_status["last_error"] = None
         try:
             await self.sync_cloud()
         except Exception as e:
             log.warning("cloud sync after login failed: %s", e)
 
     def logout_cloud(self) -> None:
-        self.cloud.data.clear()
-        cloud_file.save({})
+        self.cloud.clear_login()
         self.cloud_status.update(login=None, summary=None, last_error=None)
 
     async def sync_cloud(self) -> dict:
@@ -584,12 +607,11 @@ class Hub:
             try:
                 homes = await asyncio.to_thread(self.cloud.fetch_homes)
             except Exception as e:
-                self.cloud_status["last_error"] = str(e)
+                self.cloud_status["last_error"] = SESSION_EXPIRED if self.cloud.session_expired else str(e)
                 self.broadcast({"type": "cloud"})
                 raise
-            finally:
-                if self.cloud.data:
-                    cloud_file.save(self.cloud.data)
+            # renew() and QR login persist themselves. Saving again here can overwrite a newer
+            # token with the snapshot from before that renew.
             room_of, room_order = rooms_from_homes(homes)
             cloud_devices = [d for h in homes for d in h["devices"]]
             self._apply_cloud_online({str(d["did"]): bool(d.get("isOnline")) for d in cloud_devices})

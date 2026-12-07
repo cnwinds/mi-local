@@ -21,7 +21,7 @@ from .cameras import go2rtc_accounts, go2rtc_login, relay, stream_name
 from .demo import seed as seed_demo
 from .hub import Hub
 from .lockin_capture import ca_pem
-from .micloud import CloudError
+from .micloud import SESSION_EXPIRED, CloudError
 from .ranges import byte_range
 from .store import DATA_DIR, floorplan_file, panels_file, scenes_file
 
@@ -474,7 +474,7 @@ async def run_scene(scene_id: str):
 @app.get("/api/cloud")
 def cloud_status():
     return {"logged_in": hub.cloud.logged_in, "user_id": hub.cloud.data.get("user_id"), "region": hub.cloud.region,
-            **hub.cloud_status}
+            "session_expired": hub.cloud.session_expired, **hub.cloud_status}
 
 
 class CloudLoginRequest(BaseModel):
@@ -485,6 +485,8 @@ class CloudLoginRequest(BaseModel):
 async def cloud_login(body: CloudLoginRequest | None = None):
     try:
         return await hub.start_cloud_login((body or CloudLoginRequest()).region)
+    except CloudError as e:
+        raise HTTPException(409, str(e))
     except Exception as e:
         raise HTTPException(502, f"无法连接小米账号服务：{e}")
 
@@ -492,7 +494,7 @@ async def cloud_login(body: CloudLoginRequest | None = None):
 @app.post("/api/cloud/sync")
 async def cloud_sync():
     if not hub.cloud.logged_in:
-        raise HTTPException(400, "未登录米家账号")
+        raise HTTPException(400, SESSION_EXPIRED if hub.cloud.session_expired else "未登录米家账号")
     try:
         return await hub.sync_cloud()
     except Exception as e:
@@ -738,12 +740,13 @@ def _camera(camera_id: str) -> dict:
 
 async def _cloud_media(fn, *args):
     if not hub.cloud.logged_in:
-        raise HTTPException(409, "还没有登录米家账号")
+        raise HTTPException(409, SESSION_EXPIRED if hub.cloud.session_expired else "还没有登录米家账号")
     try:
         return await asyncio.to_thread(fn, *args)
     except KeyError:
         raise HTTPException(404, "没有这条记录，刷新列表再试")
     except (CloudError, requests.RequestException, ValueError) as e:
+        hub._notify_if_session_expired()
         raise HTTPException(502, f"米家云暂时取不到：{e}")
 
 

@@ -212,6 +212,7 @@ export interface CloudStatus {
   logged_in: boolean
   user_id: string | null
   region: CloudRegion
+  session_expired?: boolean
   last_sync: number | null
   last_error: string | null
   summary: SyncSummary | null

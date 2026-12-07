@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { showConfirmDialog, showFailToast, showSuccessToast } from 'vant'
 import { api, type CloudRegion, type SyncSummary } from '../api'
 import { cloud, loadCloud } from '../store'
@@ -14,6 +14,13 @@ const REGIONS: { id: CloudRegion; name: string }[] = [
   { id: 'us', name: '美国' }, { id: 'ru', name: '俄罗斯' }, { id: 'i2', name: '印度' },
 ]
 const region = ref<CloudRegion>('cn')
+// Apply the saved region once. Later cloud reloads must not wipe a region the user just picked.
+const regionPinned = ref(false)
+watch(cloud, (c) => {
+  if (regionPinned.value || !c?.region) return
+  region.value = c.region
+  regionPinned.value = true
+}, { immediate: true })
 const regionName = computed(() => REGIONS.find((r) => r.id === cloud.value?.region)?.name)
 
 const login = computed(() => cloud.value?.login)
@@ -65,19 +72,20 @@ async function logout() {
 
 <template>
   <div class="cloud card" v-if="cloud">
-    <div class="badge" :class="{ on: cloud.logged_in, error: cloud.logged_in && cloud.last_error }">
+    <div class="badge" :class="{ on: cloud.logged_in, error: (!cloud.logged_in && cloud.session_expired) || (cloud.logged_in && cloud.last_error) }">
       <CloudIcon :size="18" />
     </div>
     <div class="text" :title="cloud.logged_in ? `米家账号 ${cloud.user_id}` : ''">
       <div class="title">米家同步</div>
-      <div v-if="!cloud.logged_in" class="sub">登录后自动同步设备名称、房间和密钥</div>
+      <div v-if="cloud.session_expired" class="sub error">米家登录已失效，请重新扫码（本地控制不受影响）</div>
+      <div v-else-if="!cloud.logged_in" class="sub">登录后自动同步设备名称、房间和密钥</div>
       <div v-else-if="cloud.last_error" class="sub error">同步失败：{{ cloud.last_error }}（断网时正常，本地功能不受影响）</div>
       <div v-else class="sub">
         <template v-if="cloud.region !== 'cn'">{{ regionName }} · </template>
         {{ cloud.last_sync ? timeFmt.format(new Date(cloud.last_sync * 1000)) : '尚未同步' }}<template v-if="summaryText"> · {{ summaryText }}</template>
       </div>
     </div>
-    <select v-if="!cloud.logged_in" v-model="region" class="region" title="米家 App 里设置的服务器地区">
+    <select v-if="!cloud.logged_in" v-model="region" class="region" title="米家 App 里设置的服务器地区" @change="regionPinned = true">
       <option v-for="r in REGIONS" :key="r.id" :value="r.id">{{ r.name }}</option>
     </select>
     <template v-if="cloud.logged_in">
@@ -86,7 +94,7 @@ async function logout() {
       </button>
       <button class="icon-btn" title="退出米家账号" @click="logout"><LogOut :size="16" /></button>
     </template>
-    <van-button v-else size="small" round type="primary" @click="startLogin">扫码登录</van-button>
+    <van-button v-else size="small" round type="primary" @click="startLogin">{{ cloud.session_expired ? '重新扫码' : '扫码登录' }}</van-button>
 
     <van-popup v-model:show="showQr" round closeable :style="{ width: '86%' }">
       <div class="qr" v-if="login">
@@ -153,6 +161,7 @@ async function logout() {
 }
 .sub.error {
   color: var(--heat);
+  white-space: normal;
 }
 .region {
   flex: none;
